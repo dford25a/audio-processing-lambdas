@@ -14,6 +14,8 @@ from openai import OpenAI
 # --- CONFIGURATION ---
 OPENAI_API_KEY_FROM_ENV = os.environ.get('OPENAI_API_KEY')
 AWS_REGION = os.environ.get('AWS_REGION', 'us-east-2')
+# gpt-image-1-mini was shut down by OpenAI on 2026-12-01. Set via Terraform (var.image_model).
+IMAGE_MODEL = os.environ.get('IMAGE_MODEL', 'gpt-image-2.6-sunburst')
 
 # --- VALIDATE ESSENTIAL CONFIGURATION ---
 if not OPENAI_API_KEY_FROM_ENV:
@@ -97,6 +99,13 @@ image_format_lookup = {
     }
 }
 
+def log_image_usage(response, quality: str) -> None:
+    """Logs token usage so per-image cost can be measured from CloudWatch."""
+    usage = getattr(response, "usage", None)
+    if usage:
+        print(f"  image usage model={IMAGE_MODEL} quality={quality} {usage}")
+
+
 def generate_and_upload_image(
     prompt_suffix: str,
     s3_bucket: str,
@@ -125,12 +134,13 @@ def generate_and_upload_image(
             print(f"  Prompt: '{full_prompt[:100]}...'")
 
         response = openai_client.images.generate(
-            model="gpt-image-1-mini",
+            model=IMAGE_MODEL,
             prompt=full_prompt,
             n=1,
             size="1536x1024",
             quality=image_quality
         )
+        log_image_usage(response, image_quality)
 
         if response.data and response.data[0].b64_json:
             image_data_b64 = response.data[0].b64_json

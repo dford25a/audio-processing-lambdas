@@ -20,19 +20,21 @@ APPSYNC_API_KEY = os.environ.get('APPSYNC_API_KEY')
 AWS_REGION = os.environ.get('AWS_REGION', 'us-east-2')
 BUCKET_NAME = os.environ.get('BUCKET_NAME')
 
-# Session status written while regeneration runs, and the status restored when it
-# finishes. REGENERATING_IMAGES is a valid TranscriptionStatus enum value; keeping
-# these overridable via env means the value can change without a code deploy.
+# Session status written while regeneration runs. When it finishes, the worker restores
+# the status the session had before regen (captured by the dispatcher); REGEN_DONE_STATUS
+# is only the fallback when that is unknown. SAVED = backend is done with the session.
+# REGENERATING_IMAGES is a valid TranscriptionStatus enum value; keeping these
+# overridable via env means the value can change without a code deploy.
 REGEN_BUSY_STATUS = os.environ.get('REGEN_BUSY_STATUS', 'REGENERATING_IMAGES')
-REGEN_DONE_STATUS = os.environ.get('REGEN_DONE_STATUS', 'READ')
+REGEN_DONE_STATUS = os.environ.get('REGEN_DONE_STATUS', 'SAVED')
 
 # Image models. Kept as env vars so the model / fidelity can be tuned (cost vs quality)
 # without a code deploy. `regenerate: true` -> fresh text-to-image with IMAGE_MODEL;
 # `regenerate: false` -> OpenAI image edit of the existing image with EDIT_MODEL.
-# input_fidelity="high" preserves faces/detail on edits (gpt-image-1 / gpt-image-1.5
-# only) at a higher input-token cost; left empty it is omitted from the request.
-IMAGE_MODEL = os.environ.get('IMAGE_MODEL', 'gpt-image-1-mini')
-EDIT_MODEL = os.environ.get('EDIT_MODEL', 'gpt-image-1-mini')
+# gpt-image-1-mini was shut down by OpenAI on 2026-12-01. input_fidelity is not
+# supported on gpt-image-2+ models: keep EDIT_INPUT_FIDELITY empty so it is omitted.
+IMAGE_MODEL = os.environ.get('IMAGE_MODEL', 'gpt-image-2.6-sunburst')
+EDIT_MODEL = os.environ.get('EDIT_MODEL', 'gpt-image-2.6-sunburst')
 EDIT_INPUT_FIDELITY = os.environ.get('EDIT_INPUT_FIDELITY', '')
 
 # --- VALIDATE ESSENTIAL CONFIGURATION ---
@@ -250,6 +252,7 @@ def generate_and_upload_image(scene_prompt: str, style_prompt: str, image_qualit
             size="1536x1024",
             quality=openai_quality_for(image_quality),
         )
+        log_image_usage(response, IMAGE_MODEL, openai_quality_for(image_quality))
         if not (response.data and response.data[0].b64_json):
             print(f"  No image data returned for {s3_key}.")
             return None
@@ -264,6 +267,13 @@ def generate_and_upload_image(scene_prompt: str, style_prompt: str, image_qualit
         print(f"  Error generating {s3_key}: {e}")
         traceback.print_exc()
         return None
+
+
+def log_image_usage(response, model: str, quality: str) -> None:
+    """Logs token usage so per-image cost can be measured from CloudWatch."""
+    usage = getattr(response, "usage", None)
+    if usage:
+        print(f"  image usage model={model} quality={quality} {usage}")
 
 
 def _image_file(image_bytes: bytes, name: str = "image.png") -> io.BytesIO:
@@ -310,6 +320,7 @@ def edit_and_upload_image(input_image_key: str, edit_instruction: str, image_qua
         edit_kwargs["input_fidelity"] = EDIT_INPUT_FIDELITY
     try:
         response = openai_client.images.edit(**edit_kwargs)
+        log_image_usage(response, EDIT_MODEL, edit_kwargs["quality"])
         if not (response.data and response.data[0].b64_json):
             print(f"  No image data returned for edit {s3_key}.")
             return None
@@ -409,6 +420,13 @@ def _append_history(existing: Optional[List[str]], current_active: Optional[str]
 # Background worker — does the actual regeneration
 # ---------------------------------------------------------------------------
 
+def _restore_status(prior: Optional[str]) -> str:
+    """Status to put back after regen: the pre-regen status, else REGEN_DONE_STATUS."""
+    if prior and prior != REGEN_BUSY_STATUS:
+        return prior
+    return REGEN_DONE_STATUS
+
+
 def handle_background(payload: Dict[str, Any]) -> None:
     session_id = payload["sessionId"]
     targets = payload.get("targets", {})
@@ -416,6 +434,7 @@ def handle_background(payload: Dict[str, Any]) -> None:
     user_instructions = payload.get("userInstructions", "") or ""
     user_tx_id = payload.get("userTransactionsTransactionsId")
     credits_charged = payload.get("creditsCharged", 0) or 0
+    done_status = _restore_status(payload.get("restoreStatus"))
 
     style_prompt = resolve_style_prompt(image_instructions.get("selectedStyle"))
     image_quality = image_instructions.get("imageQuality", "Standard quality")
@@ -496,7 +515,7 @@ def handle_background(payload: Dict[str, Any]) -> None:
             res = update_session({
                 "id": session_id,
                 "_version": restore["_version"],
-                "transcriptionStatus": REGEN_DONE_STATUS,
+                "transcriptionStatus": done_status,
             })
             if not res:
                 print(f"[CRITICAL] Failed to restore status for session {session_id}.")
@@ -580,6 +599,7 @@ def handle_dispatch(event, context) -> Dict[str, Any]:
         return _http(False, f"Session {session_id} not found.")
 
     current_regen_count = session.get("regenerateImageCount") or 0
+    prior_status = session.get("transcriptionStatus")
 
     # Count one per image the user asked to regenerate (cover + each segment).
     images_requested = (1 if include_cover else 0) + len(segment_ids)
@@ -613,6 +633,7 @@ def handle_dispatch(event, context) -> Dict[str, Any]:
         "userInstructions": user_instructions,
         "userTransactionsTransactionsId": user_tx_id,
         "creditsCharged": credits_to_charge,
+        "restoreStatus": prior_status,
     }
     try:
         lambda_client.invoke(
@@ -628,7 +649,7 @@ def handle_dispatch(event, context) -> Dict[str, Any]:
         restore = get_session(session_id)
         if restore:
             update_session({"id": session_id, "_version": restore["_version"],
-                            "transcriptionStatus": REGEN_DONE_STATUS})
+                            "transcriptionStatus": _restore_status(prior_status)})
         return _http(False, "Failed to start image regeneration; please retry.")
 
     return _http(True, "", {"message": "Image regeneration started."})

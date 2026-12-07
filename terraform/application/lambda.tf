@@ -688,6 +688,7 @@ resource "aws_lambda_function" "generate_segment_images" {
       BUCKET_NAME    = local.config.s3_bucket
       ENVIRONMENT    = var.environment
       OPENAI_API_KEY = var.openai_api_key
+      IMAGE_MODEL    = var.image_model
     }
   }
 
@@ -904,6 +905,8 @@ resource "aws_lambda_function" "revise_images_async" {
       OPENAI_API_KEY  = var.openai_api_key
       APPSYNC_API_URL = var.appsync_api_url
       APPSYNC_API_KEY = var.appsync_api_key
+      IMAGE_MODEL     = var.image_model
+      EDIT_MODEL      = var.image_model
     }
   }
 
